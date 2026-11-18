@@ -1,5 +1,6 @@
 import time
 from typing import Optional, Any
+import certifi
 import redis.asyncio as aioredis
 from redis.exceptions import RedisError, ConnectionError, TimeoutError
 
@@ -23,18 +24,25 @@ class RedisService:
         Initializes connection pool and verifies connection via ping.
         """
         try:
-            logger.info(f"Connecting to Redis at {settings.REDIS_URL.split('@')[-1] if '@' in settings.REDIS_URL else settings.REDIS_URL}...")
+            display_url = settings.REDIS_URL.split('@')[-1] if '@' in settings.REDIS_URL else settings.REDIS_URL
+            logger.info(f"Connecting to Redis at {display_url}...")
 
-            # Auto-detect SSL based on scheme or settings
-            use_ssl = settings.REDIS_SSL or settings.REDIS_URL.startswith("rediss://")
+            is_ssl = settings.REDIS_SSL or settings.REDIS_URL.startswith("rediss://")
+
+            pool_kwargs: dict[str, Any] = {
+                "max_connections": settings.REDIS_MAX_CONNECTIONS,
+                "socket_timeout": settings.REDIS_TIMEOUT_SECONDS,
+                "socket_connect_timeout": settings.REDIS_TIMEOUT_SECONDS,
+                "decode_responses": True,
+            }
+
+            # For TLS/SSL (e.g. Upstash rediss://), inject trusted CA certs without passing invalid 'ssl' kwarg
+            if is_ssl:
+                pool_kwargs["ssl_ca_certs"] = certifi.where()
 
             self._pool = aioredis.ConnectionPool.from_url(
                 settings.REDIS_URL,
-                max_connections=settings.REDIS_MAX_CONNECTIONS,
-                socket_timeout=settings.REDIS_TIMEOUT_SECONDS,
-                socket_connect_timeout=settings.REDIS_TIMEOUT_SECONDS,
-                ssl=use_ssl,
-                decode_responses=True,
+                **pool_kwargs,
             )
             self.client = aioredis.Redis(connection_pool=self._pool)
 

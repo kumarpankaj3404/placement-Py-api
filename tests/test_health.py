@@ -31,9 +31,10 @@ def test_api_v1_health_check(client: TestClient):
 
 
 def test_system_info_endpoint(client: TestClient):
+    from app.core.config import settings
     response = client.get("/api/v1/system/info")
     assert response.status_code == 200
     data = response.json()
     assert "python_version" in data
     assert "groq_models" in data
-    assert data["groq_models"]["primary"] == "llama-3.3-70b-versatile"
+    assert data["groq_models"]["primary"] == settings.GROQ_MODEL

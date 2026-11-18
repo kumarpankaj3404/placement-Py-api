@@ -11,12 +11,13 @@ def test_settings_cors_parsing():
 
 
 def test_groq_service_initialization():
+    settings = get_settings()
     service = GroqLLMService()
     status = service.get_status()
     assert "primary_model" in status
     assert "fallback_model" in status
-    assert status["primary_model"] == "llama-3.3-70b-versatile"
-    assert status["fallback_model"] == "llama-3.1-8b-instant"
+    assert status["primary_model"] == settings.GROQ_MODEL
+    assert status["fallback_model"] == settings.GROQ_FALLBACK_MODEL
 
 
 @pytest.mark.asyncio
