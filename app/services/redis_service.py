@@ -33,6 +33,8 @@ class RedisService:
                 "max_connections": settings.REDIS_MAX_CONNECTIONS,
                 "socket_timeout": settings.REDIS_TIMEOUT_SECONDS,
                 "socket_connect_timeout": settings.REDIS_TIMEOUT_SECONDS,
+                "retry_on_timeout": True,
+                "health_check_interval": 30,
                 "decode_responses": True,
             }
 
@@ -144,6 +146,7 @@ class RedisService:
             start = time.perf_counter()
             await self.client.ping()
             latency = (time.perf_counter() - start) * 1000
+            self.is_connected = True
             return {
                 "status": "healthy",
                 "configured": True,
@@ -151,7 +154,33 @@ class RedisService:
                 "latency_ms": round(latency, 2),
                 "error": None
             }
+        except (ConnectionError, TimeoutError):
+            # Attempt a quick reconnect if the cloud server closed the idle connection
+            logger.info("Redis connection timed out or closed; attempting re-connect...")
+            try:
+                await self.connect()
+                start = time.perf_counter()
+                await self.client.ping()
+                latency = (time.perf_counter() - start) * 1000
+                self.is_connected = True
+                return {
+                    "status": "healthy",
+                    "configured": True,
+                    "url": settings.REDIS_URL.split("@")[-1] if "@" in settings.REDIS_URL else settings.REDIS_URL,
+                    "latency_ms": round(latency, 2),
+                    "error": None
+                }
+            except Exception as retry_err:
+                self.is_connected = False
+                return {
+                    "status": "unhealthy",
+                    "configured": True,
+                    "url": settings.REDIS_URL.split("@")[-1] if "@" in settings.REDIS_URL else settings.REDIS_URL,
+                    "latency_ms": None,
+                    "error": str(retry_err)
+                }
         except Exception as e:
+            self.is_connected = False
             return {
                 "status": "unhealthy",
                 "configured": True,

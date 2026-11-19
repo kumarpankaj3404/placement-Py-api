@@ -31,7 +31,7 @@ class Settings(BaseSettings):
     REDIS_URL: str = "redis://localhost:6379/0"
     REDIS_SSL: bool = False
     REDIS_MAX_CONNECTIONS: int = 10
-    REDIS_TIMEOUT_SECONDS: int = 5
+    REDIS_TIMEOUT_SECONDS: int = 10
     REDIS_REQUIRED: bool = False
 
     # Optional Upstash REST API credentials
