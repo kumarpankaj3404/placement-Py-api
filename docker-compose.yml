@@ -1,44 +1,39 @@
+# Cloud-Only Compose Setup (uses Upstash Cloud Redis, Upstash QStash, Groq Cloud, MongoDB Atlas via .env)
 services:
-  # Local Redis for offline development & testing
-  redis:
-    image: redis:7-alpine
-    container_name: placeprep_redis_dev
-    restart: unless-stopped
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis_data:/data
-    command: ["redis-server", "--appendonly", "yes"]
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 3s
-      retries: 5
-
-  # PlacePrep Python Backend Service
   api:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: placeprep_python_api
     restart: unless-stopped
+    env_file:
+      - .env
     ports:
       - "8000:8000"
-    environment:
-      - ENVIRONMENT=development
-      - DEBUG=true
-      - REDIS_URL=redis://redis:6379/0
-      - REDIS_REQUIRED=false
-      - GROQ_API_KEY=${GROQ_API_KEY:-mock-groq-api-key}
-      - GROQ_MODEL=llama-3.3-70b-versatile
-      - GROQ_FALLBACK_MODEL=llama-3.1-8b-instant
     volumes:
       - .:/app
-    depends_on:
-      redis:
-        condition: service_healthy
     command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
 
-volumes:
-  redis_data:
-    driver: local
+  celery_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: placeprep_celery_worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - .:/app
+    command:
+      [
+        "celery",
+        "-A",
+        "app.worker.celery_app:celery_app",
+        "worker",
+        "--loglevel=info",
+        "--queues=submissions,ai_generation,default",
+        "--concurrency=2",
+        "--without-gossip",
+        "--without-mingle",
+        "--without-heartbeat",
+      ]

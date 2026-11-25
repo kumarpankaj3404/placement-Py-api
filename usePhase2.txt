@@ -1,0 +1,230 @@
+================================================================================
+PLACEPREP SECURE - PYTHON BACKEND SERVICE (placement-Py-api)
+PHASE 2 QUICK USAGE GUIDE, COMMANDS & EXTERNAL SETUP REFERENCE
+Author: Pankaj Kumar (Senior Python Backend Developer)
+================================================================================
+
+--------------------------------------------------------------------------------
+1. MAIN COMMANDS (RUN THESE FIRST)
+--------------------------------------------------------------------------------
+
+[A] Run Automated Tests (26 Unit & Integration Tests - Fast Offline Check):
+    source .venv/bin/activate
+    pytest -v
+
+[B] Run the FastAPI Server Locally (Terminal 1 - Connected to Cloud Services):
+    source .venv/bin/activate
+    uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+    * Interactive Swagger Docs: http://localhost:8000/docs
+    * ReDoc Documentation:     http://localhost:8000/redoc
+    * Health Check Probe:      http://localhost:8000/health
+
+[C] Run the Celery Worker Locally (Terminal 2 - Cloud Upstash Redis Broker):
+    source .venv/bin/activate
+    celery -A app.worker.celery_app:celery_app worker \
+      --loglevel=info \
+      --queues=submissions,ai_generation,default \
+      --concurrency=2 \
+      --without-gossip \
+      --without-mingle \
+      --without-heartbeat
+
+    NOTE: The `--without-gossip --without-mingle --without-heartbeat` flags are
+    important for Upstash Cloud Redis free tier because they stop Celery from
+    sending constant idle pub/sub commands.
+
+[D] Run Both API + Celery Worker with Docker Compose (Cloud-Only Setup):
+    docker compose up --build          # Foreground (see live logs)
+    docker compose up -d --build       # Background
+    docker compose logs -f             # Stream API + Worker logs
+    docker compose down                # Stop containers
+
+[E] Quick Diagnostic Checks (Verify Celery Tasks & Routes):
+    source .venv/bin/activate
+    python -c "from app.worker.celery_app import celery_app; celery_app.loader.import_default_modules(); print(sorted(t for t in celery_app.tasks if not t.startswith('celery.')))"
+
+
+--------------------------------------------------------------------------------
+2. EXTERNAL PREREQUISITES & ACTIONS REQUIRED BY YOU
+--------------------------------------------------------------------------------
+
+Because Phase 2 runs in **Cloud-Only** mode (no local Redis container), you need
+the following external cloud credentials and manual setups in `.env`:
+
+1. GROQ CLOUD API KEY (Required for Multi-Format AI Question Generation):
+   - Console: https://console.groq.com/keys
+   - Create/copy your API key (`gsk_...`).
+   - Set in `.env`:
+     GROQ_API_KEY=gsk_your_actual_key_here
+     GROQ_MODEL=llama-3.3-70b-versatile
+     GROQ_FALLBACK_MODEL=llama-3.1-8b-instant
+
+2. UPSTASH CLOUD REDIS (Required for Cache, Idempotency, DLQ & Celery Broker):
+   - Console: https://console.upstash.com/
+   - Use the TLS connection string (`rediss://`, double 's') from your Upstash Redis DB.
+   - Set in `.env`:
+     REDIS_URL=rediss://default:<your_password>@<your_endpoint>.upstash.io:6379
+     REDIS_SSL=true
+     REDIS_REQUIRED=false   # Set to true in staging/production
+
+3. UPSTASH QSTASH (Required for Async Node.js -> Python Submission Delivery):
+   - Console: https://console.upstash.com/qstash (coordinate with Atanu if he provisioned it).
+   - Copy the signing keys from Upstash QStash Console into `.env`:
+     QSTASH_CURRENT_SIGNING_KEY=sig_...
+     QSTASH_NEXT_SIGNING_KEY=sig_...
+     QSTASH_TOKEN=...
+     QSTASH_VERIFY_SIGNATURE=true
+   - For Local Development Testing with Live QStash Cloud:
+     * Upstash QStash in the cloud CANNOT reach `http://localhost:8000` directly.
+     * Expose your local port 8000 using a tunnel (e.g. `ngrok http 8000` or Cloudflare Tunnel).
+     * Give Kaif (Node.js) your tunnel webhook URL:
+       https://<your-tunnel-domain>/api/v1/workers/qstash/submissions
+     * Optional: Set `QSTASH_EXPECTED_URL` to that exact public URL if you want strict `sub` claim matching.
+     * Configure QStash Dead Letter Queue (DLQ) webhook (optional) to:
+       https://<your-tunnel-domain>/api/v1/workers/qstash/dlq
+   - Shortcut for Local Swagger/Curl Testing WITHOUT QStash Cloud:
+     * Set `QSTASH_VERIFY_SIGNATURE=false` in `.env` (ONLY works in `development`/`test`, never in `staging`/`production`).
+
+4. INTERNAL SERVICE SECRET (Shared Between Kaif's Node.js API & Python):
+   - Generate a random secret in terminal:
+     openssl rand -hex 32
+   - Put the EXACT SAME key in both your `.env` and Kaif's Node.js `.env`:
+     INTERNAL_API_KEY=your_generated_hex_secret_here
+   - Node.js must send header `X-Internal-Secret: <key>` on calls to:
+     * `/api/v1/generate/*`
+     * `/api/v1/workers/submissions/enqueue`
+     * `/api/v1/workers/jobs/{task_id}`
+     * `/api/v1/workers/dlq`
+
+5. MONGODB ATLAS M0 CLUSTER (Optional in Phase 2 - Execution Run Logs):
+   - Get the `mongodb+srv://...` URI from Atanu / https://cloud.mongodb.com/.
+   - Ensure your Mac IP (or `0.0.0.0/0` temporarily for dev / Azure IPs for prod)
+     is allowed under Atlas "Network Access".
+   - Set in `.env`:
+     MONGODB_URI=mongodb+srv://<user>:<password>@<cluster>.mongodb.net/?retryWrites=true&w=majority
+     MONGODB_DB_NAME=placeprep_secure
+     MONGODB_EXECUTION_LOGS_COLLECTION=execution_run_logs
+   - If left empty, Python logs a debug message and gracefully skips Atlas writes.
+
+6. NODE.JS CALLBACK URL (Optional in Phase 2):
+   - Once Kaif creates the Node.js endpoint to receive processed scores/results,
+     set in `.env`:
+     NODE_CALLBACK_URL=https://<node-backend-url>/api/internal/submissions/result
+   - If left empty, the Celery worker still grades, saves to Redis/MongoDB, and skips HTTP callback.
+
+
+--------------------------------------------------------------------------------
+3. STEP-BY-STEP SETUP FROM SCRATCH
+--------------------------------------------------------------------------------
+
+Step 1: Navigate to the project folder:
+    cd /Users/pankaj/Space/Study/Codes/Capstone/placement-Py-api
+
+Step 2: Activate the virtual environment & install Phase 2 dependencies:
+    source .venv/bin/activate
+    pip install -r requirements.txt
+
+Step 3: Verify `.env` has your Phase 2 variables (compare against `.env.example`):
+    cp .env.example .env   # ONLY if you do not already have a `.env` file!
+
+Step 4: Run the test suite to verify your local setup:
+    pytest -v
+
+Step 5: Start Terminal 1 (API) and Terminal 2 (Celery Worker) using commands [B] and [C] above.
+
+
+--------------------------------------------------------------------------------
+4. HOW TO VERIFY ALL PHASE 2 FEATURES (SMOKE TESTS)
+--------------------------------------------------------------------------------
+
+Once FastAPI (port 8000) and Celery Worker are running:
+
+1. Check Service Health (Redis + Groq + Celery):
+   curl http://localhost:8000/health
+
+2. Test Multi-Format AI Question Generation (Groq + LangChain + Pydantic):
+   # Example: Generate a story-based Simulation Coding problem
+   curl -X POST http://localhost:8000/api/v1/generate/simulation \
+     -H "Content-Type: application/json" \
+     -H "X-Internal-Secret: <YOUR_INTERNAL_API_KEY>" \
+     -d '{
+       "subject": "DSA",
+       "topic": "Sliding Window",
+       "difficulty": "MEDIUM",
+       "company_pattern": "TCS NQT",
+       "language": "python",
+       "count": 1
+     }'
+
+   # Other generation endpoints (also available in Swagger http://localhost:8000/docs):
+   # - POST /api/v1/generate/mcq
+   # - POST /api/v1/generate/ui-task
+   # - POST /api/v1/generate/sql-task
+   # - POST /api/v1/generate/batch
+   # - POST /api/v1/generate/async   (runs via Celery `ai_generation` queue)
+
+3. Test Async Submission Pipeline (Enqueue -> Celery Worker -> Job Status):
+   # Enqueue a submission directly (simulating Node.js / QStash payload):
+   curl -X POST http://localhost:8000/api/v1/workers/submissions/enqueue \
+     -H "Content-Type: application/json" \
+     -H "X-Internal-Secret: <YOUR_INTERNAL_API_KEY>" \
+     -d '{
+       "event_id": "evt-smoke-test-001",
+       "submission_id": "sub-smoke-001",
+       "attempt_id": "att-smoke-001",
+       "assessment_id": "asm-smoke-001",
+       "question_id": "q-smoke-001",
+       "student_id": "stu-smoke-001",
+       "tenant_id": "ten-demo",
+       "type": "SIMULATION",
+       "submitted_at": "2026-11-25T10:00:00Z",
+       "deadline_at": "2026-11-25T10:30:00Z",
+       "grace_period_seconds": 30,
+       "language": "python",
+       "source_code": "def solve(x):\n    return x + 1\n"
+     }'
+
+   # Copy `task_id` from the 202 response and poll status:
+   curl http://localhost:8000/api/v1/workers/jobs/<TASK_ID> \
+     -H "X-Internal-Secret: <YOUR_INTERNAL_API_KEY>"
+
+   # Send the exact same `event_id` again to verify Idempotency returns `DUPLICATE_SKIPPED`!
+
+4. Test Server-Side Deadline Rejection:
+   # Send `submitted_at` AFTER `deadline_at + grace_period_seconds` and poll `/jobs/{task_id}`:
+   # Result `status` will be `"LATE_REJECTED"`, `is_late: true`, `score: 0.0`.
+
+5. Test Dead Letter Queue (DLQ) Listing:
+   curl http://localhost:8000/api/v1/workers/dlq \
+     -H "X-Internal-Secret: <YOUR_INTERNAL_API_KEY>"
+
+6. Test Strict Pydantic Validation (Should return HTTP 422):
+   # Send malformed JSON, extra unexpected fields, or a naive datetime without `Z`/`+00:00`
+   # -> API returns HTTP 422 with `code: "VALIDATION_ERROR"` and `correlation_id`.
+
+
+--------------------------------------------------------------------------------
+5. QUICK TROUBLESHOOTING
+--------------------------------------------------------------------------------
+
+* Problem: HTTP 401 "Invalid or missing X-Internal-Secret header"
+  Solution: Your `.env` has `INTERNAL_API_KEY` set, so include `-H "X-Internal-Secret: <value>"`
+  in your curl/Postman/Swagger requests (or clear `INTERNAL_API_KEY` for local dev).
+
+* Problem: HTTP 401 "Upstash-Signature cannot be verified..." on `/workers/qstash/submissions`
+  Solution: Either send a real QStash-signed webhook using `QSTASH_CURRENT_SIGNING_KEY`,
+  or set `QSTASH_VERIFY_SIGNATURE=false` in `.env` during local `development` testing.
+
+* Problem: HTTP 422 "'submitted_at' must be timezone-aware"
+  Solution: Always send ISO-8601 UTC timestamps ending with `Z` or an offset
+  (example: `"2026-11-25T10:00:00Z"` instead of `"2026-11-25T10:00:00"`).
+
+* Problem: Celery worker fails to connect to Upstash Redis on startup
+  Solution: Check that `REDIS_URL` starts with `rediss://` (double 's') and `REDIS_SSL=true`.
+  Also verify you haven't hit Upstash free-tier daily command/connection limits.
+
+* Problem: `docker compose up` says Docker daemon is not running
+  Solution: Open Docker Desktop on macOS first, wait for it to show "Engine running",
+  then re-run `docker compose up --build`.
+================================================================================

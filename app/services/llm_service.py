@@ -1,16 +1,23 @@
 import time
-from typing import Optional, Dict, Any
-from langchain_groq import ChatGroq
+from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
+
 from langchain_core.messages import HumanMessage
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_groq import ChatGroq
+from pydantic import BaseModel
 
 from app.core.config import settings
+from app.core.exceptions import LLMGenerationError
 from app.core.logging import logger
+
+SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
 
 class GroqLLMService:
     """
     Production-grade LangChain-Groq wrapper service.
-    Provides managed ChatGroq instances, fallback handling, and status verification.
+    Provides managed ChatGroq instances, structured output invocation,
+    primary-to-fallback model failover, and status verification.
     """
 
     def __init__(self) -> None:
@@ -20,15 +27,19 @@ class GroqLLMService:
         self._check_configuration()
 
     def _check_configuration(self) -> bool:
-        """
-        Validates whether a valid Groq API key is present in settings.
-        """
+        """Validates whether a valid Groq API key is present in settings."""
         key = settings.GROQ_API_KEY
         if key and not key.startswith("mock-") and not key.startswith("gsk_your"):
             self.is_configured = True
             return True
         self.is_configured = False
         return False
+
+    def _candidate_models(self) -> List[str]:
+        models = [settings.GROQ_MODEL]
+        if settings.GROQ_FALLBACK_MODEL and settings.GROQ_FALLBACK_MODEL not in models:
+            models.append(settings.GROQ_FALLBACK_MODEL)
+        return models
 
     def get_llm(
         self,
@@ -37,9 +48,7 @@ class GroqLLMService:
         max_retries: Optional[int] = None,
         streaming: bool = False,
     ) -> ChatGroq:
-        """
-        Returns a configured ChatGroq instance.
-        """
+        """Returns a configured ChatGroq instance."""
         model_name = model or settings.GROQ_MODEL
         temp = temperature if temperature is not None else settings.GROQ_TEMPERATURE
         retries = max_retries if max_retries is not None else settings.GROQ_MAX_RETRIES
@@ -54,16 +63,112 @@ class GroqLLMService:
             model_name=model_name,
             temperature=temp,
             max_retries=retries,
+            timeout=settings.LLM_REQUEST_TIMEOUT_SECONDS,
             streaming=streaming,
         )
 
     def get_fallback_llm(self) -> ChatGroq:
-        """
-        Returns the lighter/faster fallback model (e.g. llama-3.1-8b-instant).
-        """
+        """Returns the lighter/faster fallback model (e.g. llama-3.1-8b-instant)."""
         return self.get_llm(
             model=settings.GROQ_FALLBACK_MODEL,
             temperature=settings.GROQ_TEMPERATURE,
+        )
+
+    def _build_structured_chain(
+        self,
+        *,
+        prompt: ChatPromptTemplate,
+        output_schema: Type[SchemaT],
+        model_name: str,
+        temperature: Optional[float],
+    ):
+        llm = self.get_llm(model=model_name, temperature=temperature)
+        structured_llm = llm.with_structured_output(output_schema, method="json_mode")
+        return prompt | structured_llm
+
+    async def ainvoke_structured(
+        self,
+        *,
+        prompt: ChatPromptTemplate,
+        prompt_vars: Dict[str, Any],
+        output_schema: Type[SchemaT],
+        temperature: Optional[float] = None,
+    ) -> Tuple[SchemaT, str]:
+        """
+        Asynchronously invokes a LangChain structured-output chain using Groq JSON mode,
+        automatically failing over from primary model to fallback model on error.
+        """
+        if not self._check_configuration():
+            raise LLMGenerationError(
+                "Groq API key is not configured for AI generation.",
+                details="Set a valid GROQ_API_KEY in environment configuration.",
+            )
+
+        errors: List[str] = []
+        for model_name in self._candidate_models():
+            try:
+                chain = self._build_structured_chain(
+                    prompt=prompt,
+                    output_schema=output_schema,
+                    model_name=model_name,
+                    temperature=temperature,
+                )
+                result = await chain.ainvoke(prompt_vars)
+                validated = (
+                    result
+                    if isinstance(result, output_schema)
+                    else output_schema.model_validate(result)
+                )
+                return validated, model_name
+            except Exception as exc:
+                logger.warning(f"Structured Groq generation failed on model '{model_name}': {exc}")
+                errors.append(f"{model_name}: {exc}")
+
+        raise LLMGenerationError(
+            "AI question generation failed across primary and fallback Groq models.",
+            details=errors,
+        )
+
+    def invoke_structured(
+        self,
+        *,
+        prompt: ChatPromptTemplate,
+        prompt_vars: Dict[str, Any],
+        output_schema: Type[SchemaT],
+        temperature: Optional[float] = None,
+    ) -> Tuple[SchemaT, str]:
+        """
+        Synchronous counterpart of `ainvoke_structured` for Celery worker tasks.
+        """
+        if not self._check_configuration():
+            raise LLMGenerationError(
+                "Groq API key is not configured for AI generation.",
+                details="Set a valid GROQ_API_KEY in environment configuration.",
+            )
+
+        errors: List[str] = []
+        for model_name in self._candidate_models():
+            try:
+                chain = self._build_structured_chain(
+                    prompt=prompt,
+                    output_schema=output_schema,
+                    model_name=model_name,
+                    temperature=temperature,
+                )
+                result = chain.invoke(prompt_vars)
+                validated = (
+                    result
+                    if isinstance(result, output_schema)
+                    else output_schema.model_validate(result)
+                )
+                return validated, model_name
+            except Exception as exc:
+                logger.warning(f"Sync structured Groq generation failed on model '{model_name}': {exc}")
+                errors.append(f"{model_name}: {exc}")
+
+        raise LLMGenerationError(
+            "AI question generation failed across primary and fallback Groq models.",
+            details=errors,
         )
 
     async def test_connection(self, prompt: str = "Say 'OK' if you can read this message.") -> Dict[str, Any]:
@@ -71,7 +176,7 @@ class GroqLLMService:
         Executes a lightweight verification call to Groq to test API reachability.
         Automatically tries the fallback model if primary model is unavailable.
         """
-        if not self.is_configured:
+        if not self._check_configuration():
             return {
                 "success": False,
                 "configured": False,
@@ -124,9 +229,8 @@ class GroqLLMService:
                 }
 
     def get_status(self) -> Dict[str, Any]:
-        """
-        Returns the current configuration status of Groq service.
-        """
+        """Returns the current configuration status of Groq service."""
+        self._check_configuration()
         return {
             "configured": self.is_configured,
             "primary_model": settings.GROQ_MODEL,

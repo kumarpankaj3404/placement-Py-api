@@ -1,10 +1,11 @@
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator
-from fastapi import FastAPI, Request, status
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import RedirectResponse
 
 from app.core.config import settings
+from app.core.exceptions import register_exception_handlers
 from app.core.logging import logger
 from app.core.middlewares import CorrelationIdMiddleware
 from app.services.redis_service import redis_service
@@ -56,8 +57,9 @@ def create_app() -> FastAPI:
         version=settings.VERSION,
         description=(
             "PlacePrep Secure - Backend Python AI & Worker Service.\n\n"
-            "Phase 1 Foundation: Identity & Infrastructure Setup, FastAPI Boilerplate, "
-            "LangChain-Groq LLM integration, and Upstash Redis Cache connection."
+            "Phase 1: FastAPI Boilerplate, LangChain-Groq LLM integration, Upstash Redis Cache.\n"
+            "Phase 2: Multi-Format AI Question Generation (MCQ, Simulation, UI, SQL), "
+            "Celery Async Worker Pipeline, Upstash QStash Bridge, and Strict Pydantic Validation."
         ),
         docs_url="/docs",
         redoc_url="/redoc",
@@ -77,18 +79,8 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
 
-    # 3. Global Exception Handler
-    @app.exception_handler(Exception)
-    async def global_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-        logger.exception(f"Unhandled error processing {request.method} {request.url.path}: {exc}")
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={
-                "error": "Internal Server Error",
-                "detail": str(exc) if settings.DEBUG else "An unexpected error occurred.",
-                "path": request.url.path,
-            },
-        )
+    # 3. Unified Validation, Domain, HTTP, and Global Exception Handlers
+    register_exception_handlers(app)
 
     # 4. Root & Direct Health Probes for Cloud Infrastructure (Azure / Docker)
     @app.get("/", include_in_schema=False)

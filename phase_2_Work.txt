@@ -1,0 +1,540 @@
+================================================================================
+PLACEPREP SECURE - PHASE 2 ARCHITECTURAL & LEARNING GUIDE
+================================================================================
+Document: phase_2_Work.txt
+Author: Pankaj Kumar (Senior Python Backend Developer)
+Target Audience: Complete Beginners, Junior Developers & Team Members
+Project: PlacePrep Secure (Python Backend AI & Worker Service: placement-Py-api)
+================================================================================
+
+Welcome to Phase 2 of `placement-Py-api`!
+
+In Phase 1 (`phase_1_Work.txt`), we built a rock-solid empty house with plumbing
+(FastAPI, Redis, Groq connection, logging, and Docker).
+In Phase 2, we moved the furniture in and turned on the factory machines!
+
+If terms like "Celery", "Upstash QStash", "JWT Webhook Signature", "Idempotency",
+"Dead Letter Queue", "LangChain LCEL", "Pydantic Validation", or "AST Parsing"
+sound intimidating, do not worry. This guide breaks down EVERY single concept
+from scratch, explains WHY a real production system needs it, gives you a simple
+real-world analogy, and maps it directly to the exact files in this repository.
+
+================================================================================
+TABLE OF CONTENTS
+================================================================================
+1. The Big Picture: What Changed in Phase 2?
+2. Phase 2 Scope: What Was Built (and What Stays for Phase 3+)
+3. Beginner Guide to Every Phase 2 Technology & Concept
+   - A. Celery (Background Task Workers)
+   - B. Upstash QStash + Why We Built a QStash-to-Celery Bridge
+   - C. Cryptographic Webhook Security (PyJWT, SHA-256 Body Hash & Key Rotation)
+   - D. Service-to-Service Authentication (`X-Internal-Secret` & Timing Safety)
+   - E. Idempotency (`SET NX EX`) & At-Least-Once Delivery
+   - F. Exponential Backoff Retries & Dead Letter Queues (DLQ)
+   - G. Server-Side Authoritative Exam Timers (Timezone-Aware UTC)
+   - H. LangChain LCEL, Prompt Engineering & Groq `json_mode`
+   - I. Model Failover & AI Response Caching
+   - J. Strict Pydantic v2 Validation & Unified Error Responses (`422`)
+   - K. Safe Static Pre-Checks (`ast.parse`) vs Phase 3 Docker Sandbox
+   - L. Why Both `RedisService` (Async) and `SyncRedisService` (Sync) Exist
+   - M. MongoDB Atlas Execution Run Logs (`pymongo`) & HTTP Callbacks (`httpx`)
+4. Complete File-by-File Walkthrough (Every New & Updated File)
+5. Step-by-Step Request Lifecycles (Tracing Real Requests)
+6. Understanding the Automated Tests (`tests/`)
+7. Roadmap: What Comes Next in Phases 3, 4 & 5
+
+================================================================================
+1. THE BIG PICTURE: WHAT CHANGED IN PHASE 2?
+================================================================================
+
+Think of PlacePrep Secure as a large restaurant during campus placement season
+when 1,000 college students hit "Submit Exam" at the exact same second:
+
+- In Phase 1, our Python server only answered `/health` and diagnostic routes.
+- In Phase 2, our Python service became TWO engines working side-by-side:
+  1. **The AI Content Architect (FastAPI + LangChain + Groq)**:
+     Generates realistic placement questions on demand in 4 corporate formats:
+     - `MCQ` (Multiple-Choice Questions)
+     - `SIMULATION` (Story-based coding challenges)
+     - `UI_TASK` (HTML/CSS/React frontend modification tasks)
+     - `SQL_TASK` (Multi-table relational database query tasks)
+  2. **The Async Evaluation Factory (Upstash QStash + FastAPI + Celery)**:
+     Receives student exam submissions asynchronously so mass submissions never
+     crash the Node.js or Python servers, prevents duplicate processing, checks
+     server-side deadlines, grades/validates submissions, logs run evidence to
+     MongoDB Atlas, and sends results back to Node.js.
+
+Crucially, per our team decision, **Phase 2 is Cloud-Only**:
+We do NOT run a local Redis container in Docker anymore. Both FastAPI and the
+Celery worker connect straight to **Upstash Cloud Redis (`rediss://` TLS)**,
+**Upstash QStash**, **Groq Cloud**, and optionally **MongoDB Atlas**.
+
+================================================================================
+2. PHASE 2 SCOPE: WHAT WAS BUILT (AND WHAT STAYS FOR PHASE 3+)
+================================================================================
+
+Tasks Assigned to Pankaj in Phase 2:
+1. **Celery Worker Setup**:
+   - Production Celery app (`app/worker/celery_app.py`) using Upstash Cloud Redis
+     over TLS (`rediss://`), tuned to save free-tier Redis commands.
+   - Submission processing worker task & async AI batch generation worker task.
+   - Upstash QStash webhook receiver bridge with JWT signature verification,
+     Redis idempotency, retries, and Dead Letter Queue (DLQ) support.
+2. **LangChain / Groq Multi-Format AI Question Generation**:
+   - Dedicated prompt templates (`app/prompts/`) for `MCQ`, `SIMULATION`,
+     `UI_TASK`, and `SQL_TASK` aligned with MNC hiring patterns (e.g., TCS NQT,
+     Accenture, Capgemini).
+   - Structured JSON output parsing, model failover, and Redis caching.
+3. **Strict Pydantic v2 Validation Across FastAPI Endpoints**:
+   - Strict input models (`extra="forbid"`, trimmed strings, UTC timezone checks,
+     bounds checks, cross-field validation per assessment type).
+   - Unified JSON error handler returning clean `422` / `401` / `502` / `503`
+     responses with `correlation_id`.
+
+Explicitly Out of Scope (Built in Later Phases):
+- Phase 3: Untrusted code execution inside isolated gVisor/Kata Docker
+  containers, Reddit/GeeksforGeeks ReAct web scraper, Gamified cognitive games
+  & Redis leaderboards.
+- Phase 4: AI study-plan remediation & AI resume feedback.
+- Phase 5: Company-specific track draft approval workflows.
+
+================================================================================
+3. BEGINNER GUIDE TO EVERY PHASE 2 TECHNOLOGY & CONCEPT
+================================================================================
+
+--------------------------------------------------------------------------------
+A. CELERY (DISTRIBUTED BACKGROUND TASK QUEUE)
+--------------------------------------------------------------------------------
+- What is it?
+  Celery is Python's industry-standard library for running heavy or slow jobs
+  in the background (outside the web server's HTTP request-response cycle).
+- Why do we need it if FastAPI is already fast?
+  FastAPI handles incoming HTTP requests quickly. If 500 students submit code
+  or request AI question batches simultaneously, running all of that inside the
+  HTTP handler would block requests and cause HTTP timeouts (504 Gateway Timeout).
+  Instead, FastAPI drops a small "job ticket" into Redis and immediately replies
+  `202 Accepted` with a `task_id`. Separate **Celery worker processes** pick up
+  tickets from Redis queues (`submissions`, `ai_generation`, `default`) and
+  process them cleanly at a controlled pace (`--concurrency=2`).
+- Why the special flags (`--without-gossip --without-mingle --without-heartbeat`)?
+  By default, Celery workers constantly chat with each other via Redis pub/sub
+  messages every few seconds ("Are you alive?"). On a free cloud Upstash Redis
+  plan (which caps daily commands), that chatter wastes thousands of Redis
+  commands per hour! Disabling gossip/mingle/heartbeat keeps Upstash usage low.
+- Real-World Analogy:
+  FastAPI is the cashier at a busy coffee shop taking your order and handing you
+  a receipt (`task_id`) in 10 milliseconds. Celery workers are the baristas in
+  the back pulling order tickets off the counter and making the drinks.
+
+--------------------------------------------------------------------------------
+B. UPSTASH QSTASH + WHY WE BUILT A QSTASH-TO-CELERY BRIDGE
+--------------------------------------------------------------------------------
+- What is Upstash QStash?
+  QStash is a serverless HTTP message queue. Unlike Redis or RabbitMQ where a
+  worker *pulls* messages from a socket, QStash *pushes* messages by making an
+  HTTP `POST` request to your API endpoint (`POST /api/v1/workers/qstash/submissions`).
+- Why do we have BOTH QStash AND Celery?
+  1. Node.js (Kaif) runs on Azure App Service Free Tier and pushes submission
+     events to Upstash QStash (reliable cloud buffer when traffic spikes).
+  2. QStash calls our Python FastAPI webhook with built-in automatic retries
+     and a Dead Letter Queue if Python is temporarily down or restarting.
+  3. Because QStash expects a quick HTTP response (so it knows delivery
+     succeeded), FastAPI validates the request, hands the work to Celery, and
+     immediately returns `202 Accepted` while Celery finishes the heavy work.
+- Real-World Analogy:
+  QStash is the armored courier truck that guarantees your package reaches the
+  building's front desk (even coming back later if the door was locked).
+  FastAPI is the front-desk receptionist who signs for the package and drops it
+  onto the internal Celery conveyor belt.
+
+--------------------------------------------------------------------------------
+C. CRYPTOGRAPHIC WEBHOOK SECURITY (`PyJWT`, SHA-256 BODY HASH & KEY ROTATION)
+--------------------------------------------------------------------------------
+- The Problem:
+  Our webhook endpoint `/api/v1/workers/qstash/submissions` is an HTTP URL.
+  What stops a clever student or attacker from discovering that URL and sending
+  a fake `POST` request pretending to be QStash with `score` or forged answers?
+- How We Stop It (`app/core/security.py` -> `verify_qstash_request`):
+  Every real request from Upstash QStash includes an `Upstash-Signature` header.
+  That header is a **JWT (JSON Web Token)** signed with `HS256` using your
+  secret signing key (`QSTASH_CURRENT_SIGNING_KEY`):
+  1. We verify the JWT cryptographic signature, expiration (`exp`), and issuer
+     (`iss == "Upstash"`).
+  2. If `QSTASH_CURRENT_SIGNING_KEY` fails, we also check `QSTASH_NEXT_SIGNING_KEY`!
+     Why? In production, security teams rotate keys periodically without
+     downtime ("key rotation")—Upstash signs new messages with the new key while
+     both keys remain briefly valid.
+  3. **Body Tampering Protection**: Inside the JWT claims is a `body` field
+     containing the **unpadded base64url SHA-256 hash** of the exact raw JSON
+     bytes QStash sent. We hash the incoming raw request bytes ourselves and
+     compare them using `hmac.compare_digest` (which prevents timing attacks).
+     If a hacker changes even 1 character in the JSON body, the hash won't match
+     and we reject the request with HTTP `401 Unauthorized`!
+- Real-World Analogy:
+  A wax seal stamped on an envelope AND a tamper-proof checksum of every word
+  written inside the letter. Changing a single word breaks the seal.
+
+--------------------------------------------------------------------------------
+D. SERVICE-TO-SERVICE AUTHENTICATION (`X-Internal-Secret`)
+--------------------------------------------------------------------------------
+- What is it?
+  Endpoints like `/api/v1/generate/*` (AI question generation) or
+  `/api/v1/workers/jobs/{task_id}` are meant ONLY for Kaif's Node.js backend,
+  never directly for public browsers.
+- How it works (`verify_internal_service` in `app/core/security.py`):
+  Node.js sends a shared secret header `X-Internal-Secret`.
+  - If `INTERNAL_API_KEY` is configured, Python checks it in constant time.
+  - **Fail-Closed in Production**: If someone accidentally deploys to `staging`
+    or `production` without setting `INTERNAL_API_KEY`, Python refuses requests
+    with `503 Service Misconfigured` rather than leaving AI endpoints wide open!
+  - In `development`/`test`, if `INTERNAL_API_KEY` is blank, local Swagger tests
+    remain frictionless.
+
+--------------------------------------------------------------------------------
+E. IDEMPOTENCY (`SET NX EX`) & AT-LEAST-ONCE DELIVERY
+--------------------------------------------------------------------------------
+- What is "At-Least-Once Delivery"?
+  In cloud systems, networks glitch. Suppose QStash delivers a submission to
+  Python, Python queues it, and right before the `202` reply reaches QStash,
+  the Wi-Fi drops for 1 second. QStash thinks delivery failed and sends the
+  EXACT SAME submission a second time!
+- What is Idempotency?
+  An operation is *idempotent* if running it 2 times or 10 times produces the
+  exact same outcome as running it once—no double grading, no duplicate logs!
+- How We Implement Two Layers of Idempotency:
+  1. **HTTP Ingress Layer (`workers.py`)**:
+     Every submission carries a unique `event_id`. FastAPI runs Redis command:
+     `SET placeprep:ingress:event:<event_id> <submission_id> NX EX 86400`
+     (`NX` = "Only Set If Not Exists", `EX` = expire after 24 hours).
+     Redis guarantees this check is **atomic** (even if 2 duplicate requests hit
+     at the exact same microsecond, only ONE wins!). The winner dispatches Celery;
+     the duplicate immediately returns `status: "DUPLICATE_SKIPPED"`.
+     (Bonus: if Celery dispatch itself crashes, we delete the ingress key so
+     QStash's next retry isn't blocked!)
+  2. **Worker Layer (`submission_tasks.py`)**:
+     Before grading, the Celery worker also checks if
+     `placeprep:worker:result:<event_id>` already exists in Redis, ensuring even
+     re-queued broker tasks never re-process completed work.
+- Real-World Analogy:
+  Like an ATM transaction ID—if the network hiccups while withdrawing $50 and
+  the request retries, the bank sees the same transaction ID and does NOT
+  deduct $50 twice.
+
+--------------------------------------------------------------------------------
+F. EXPONENTIAL BACKOFF RETRIES & DEAD LETTER QUEUES (DLQ)
+--------------------------------------------------------------------------------
+- What is Exponential Backoff?
+  If a background job fails due to a temporary blip (e.g., MongoDB Atlas
+  briefly drops a packet), retrying immediately 3 times in 1 millisecond will
+  probably fail again. Instead, Celery waits progressively longer between
+  attempts: `5s`, then `10s`, then `20s` (`base * 2^retries`).
+- What is a Dead Letter Queue (DLQ)?
+  If a job fails ALL 3 retries (maybe the payload is permanently corrupted or a
+  bug hit an edge case), retrying forever would clog the queue! So we move the
+  failed job into a **Dead Letter Queue** (`placeprep:dlq:submissions` in Redis)
+  along with the error reason, timestamp, and `correlation_id`. We also expose
+  `POST /api/v1/workers/qstash/dlq` (for QStash's own DLQ webhook) and
+  `GET /api/v1/workers/dlq` so engineers can inspect and debug failed jobs.
+- Real-World Analogy:
+  If the post office tries 3 days in a row to deliver a package with a bad
+  address, they don't keep driving it around forever—they put it in the
+  "Undeliverable Mail Room" (DLQ) for a supervisor to inspect.
+
+--------------------------------------------------------------------------------
+G. SERVER-SIDE AUTHORITATIVE EXAM TIMERS (UTC ISO-8601)
+--------------------------------------------------------------------------------
+- Why do we check timers on the backend?
+  A student can open Chrome DevTools or turn back their laptop clock to fake
+  their browser timer! You NEVER trust the browser clock in an exam platform.
+- How Phase 2 enforces it (`app/schemas/submission.py` & `submission_processor.py`):
+  1. Both `submitted_at` and `deadline_at` MUST include explicit timezone info
+     (e.g., `2026-11-25T10:00:00Z`). Naive timestamps without timezones are
+     rejected with HTTP `422` so India IST vs UTC mismatches can never sneak in.
+  2. `SubmissionProcessorService.process()` checks:
+     `submitted_at > deadline_at + timedelta(seconds=grace_period_seconds)`
+     If late, evaluation stops immediately and returns `status="LATE_REJECTED"`,
+     `is_late=True`, `score=0.0`, and exact `seconds_late`!
+
+--------------------------------------------------------------------------------
+H. LANGCHAIN LCEL, PROMPT ENGINEERING & GROQ `json_mode`
+--------------------------------------------------------------------------------
+- Why can't we just ask an AI "Give me a SQL question"?
+  A plain chat response looks like: *"Sure! Here is a great SQL problem..."*
+  Software APIs and React frontends crash if they receive conversational prose
+  instead of strict JSON fields (`tables`, `ddl`, `reference_query`, `topic_tag`).
+- How Phase 2 guarantees reliable structured JSON (`app/prompts/` & `llm_service.py`):
+  1. **`PydanticOutputParser`**: Automatically turns our strict Python schemas
+     (e.g., `SimulationBatchEnvelope`) into exact JSON schema instructions that
+     get injected into the system prompt.
+  2. **Groq `method="json_mode"`**: Forces Groq's LPU engine (`llama-3.3-70b-versatile`)
+     to emit strictly valid JSON syntax (no markdown prose outside JSON).
+  3. **LCEL Chain (`prompt | structured_llm`)**: LangChain Expression Language
+     pipes the formatted prompt straight into the structured Groq wrapper and
+     validates the returned JSON back into typed Pydantic Python objects!
+
+--------------------------------------------------------------------------------
+I. MODEL FAILOVER & AI RESPONSE CACHING
+--------------------------------------------------------------------------------
+- **Automatic Model Failover (`GroqLLMService`)**:
+  If our smart primary model (`llama-3.3-70b-versatile`) hits a rate limit or
+  fails schema parsing, `ainvoke_structured` / `invoke_structured` automatically
+  falls back to our ultra-fast secondary model (`llama-3.1-8b-instant`) before
+  returning a `502 LLM_GENERATION_FAILED`.
+- **Redis AI Caching (`QuestionGeneratorService`)**:
+  We hash `(format, model, subject, topic, difficulty, company_pattern, ...)`
+  into a SHA-256 Redis key. Repeated requests with `use_cache=True` return in
+  ~2ms with `cache_hit=True` without burning Groq free-tier API quota!
+
+--------------------------------------------------------------------------------
+J. STRICT PYDANTIC V2 VALIDATION & UNIFIED ERROR RESPONSES (`422`)
+--------------------------------------------------------------------------------
+- Look at Integration Flow 7 in our Capstone plan:
+  *"Malicious requests are sent to the API... Python (Pydantic) reject the payloads with 422 Unprocessable Entity."*
+- How we hardened validation (`app/schemas/common.py`, `app/core/exceptions.py`):
+  1. `StrictBaseModel`: Sets `extra="forbid"` (rejects unexpected/injected JSON
+     fields) and `str_strip_whitespace=True` (trims whitespace automatically).
+  2. **Cross-Field Rules (`@model_validator`)**:
+     - Rejects `GAMIFIED` on the Phase 2 execution worker (since Gamified scores
+       use Phase 3's validation API).
+     - Enforces format-specific requirements (e.g., `SIMULATION` requires
+       `language` + `source_code` or `code_blob_url`; `SQL_TASK` requires
+       `sql_query` or `code_blob_url`; `MCQ` requires `selected_option_ids`).
+  3. **Unified Error Format (`register_exception_handlers`)**:
+     Every `422`, `401`, `502`, `503`, or `500` error returns the same clean JSON
+     shape containing `error`, `code`, `detail`, `correlation_id`, and `path`.
+
+--------------------------------------------------------------------------------
+K. SAFE STATIC PRE-CHECKS (`ast.parse`) VS PHASE 3 DOCKER SANDBOX
+--------------------------------------------------------------------------------
+- CRITICAL SECURITY RULE: Never run `eval()` or `exec()` on student code inside
+  your API or Celery worker! If a student submits `import os; os.system("rm -rf /")`,
+  executing it directly would destroy your server.
+- What Phase 2 does safely (`app/services/submission_processor.py`):
+  - For Python `SIMULATION` code, we run `ast.parse(code)`. That ONLY parses the
+    text into a syntax tree to catch missing colons or invalid Python syntax—it
+    **never executes** a single line of student code!
+  - For `SQL_TASK`, regex static checks block dangerous DDL (`DROP`, `TRUNCATE`,
+    `ALTER`), verify balanced parentheses, and check expected SQL keywords.
+  - For `UI_TASK`, static checks match submitted HTML/CSS/JSX against
+    `acceptance_criteria`.
+  - Real isolated untrusted code execution happens in **Phase 3** inside an
+    ephemeral gVisor/Kata Docker container with zero internet access.
+
+--------------------------------------------------------------------------------
+L. WHY BOTH `RedisService` (ASYNC) AND `SyncRedisService` (SYNC) EXIST
+--------------------------------------------------------------------------------
+- FastAPI uses Python `async/await` (an asyncio event loop). `RedisService` uses
+  `redis.asyncio` so FastAPI never blocks waiting on network I/O.
+- Standard Celery workers are **synchronous** processes (not asyncio). If a
+  Celery task tries to reuse FastAPI's `redis.asyncio` pool inside repeated
+  `asyncio.run()` calls, Python throws `"Event loop is closed"` crashes!
+- Therefore, `app/services/redis_service.py` provides:
+  - `redis_service` (`redis.asyncio`) for FastAPI HTTP routes.
+  - `sync_redis_service` (`redis.Redis`) for Celery worker tasks.
+  Both share `build_redis_pool_kwargs()` for identical Upstash `rediss://` TLS
+  `certifi` setup, plus an in-memory TTL fallback (`_InMemoryTTLStore`) when
+  `REDIS_REQUIRED=false` in offline unit tests.
+
+--------------------------------------------------------------------------------
+M. MONGODB ATLAS RUN LOGS (`pymongo`) & NODE.JS CALLBACKS (`httpx`)
+--------------------------------------------------------------------------------
+- **Multi-Database Rule**: Remember from our architecture doc—**PostgreSQL**
+  (Node.js) owns authoritative user scores, while **MongoDB Atlas** owns
+  execution run logs and evidence (and never stores official scores).
+- `ExecutionLogService` (`app/services/execution_log_service.py`) uses `pymongo`
+  with `certifi` TLS to upsert run logs keyed by `event_id` (gracefully skipping
+  if `MONGODB_URI` isn't configured yet).
+- `CallbackService` (`app/services/callback_service.py`) uses `httpx.Client` to
+  POST the completed `EvaluationResult` JSON back to `NODE_CALLBACK_URL` with
+  `X-Correlation-ID` and `X-Internal-Secret` headers (gracefully skipping if unset).
+
+================================================================================
+4. COMPLETE FILE-BY-FILE WALKTHROUGH (HOW TO READ THE CODEBASE)
+================================================================================
+
+Core & Security Layer (`app/core/`):
+1. `app/core/config.py`:
+   - Stores all Phase 1 + Phase 2 settings (`VERSION="2.0.0"`, `INTERNAL_API_KEY`,
+     `QSTASH_*`, `CELERY_*`, `IDEMPOTENCY_TTL_SECONDS`, `DLQ_*`, `MONGODB_*`,
+     `NODE_CALLBACK_URL`) plus helpers `is_production_like`,
+     `effective_celery_broker_url`, `effective_celery_result_backend`.
+2. `app/core/exceptions.py`:
+   - Custom exception hierarchy (`PlacePrepError`, `AuthenticationError`,
+     `SignatureVerificationError`, `ServiceMisconfiguredError`,
+     `LLMGenerationError`, `ExternalServiceError`) and `register_exception_handlers(app)`.
+3. `app/core/security.py`:
+   - `verify_internal_service` (`X-Internal-Secret`) and `verify_qstash_request`
+     (`Upstash-Signature` JWT + SHA-256 raw body verification + key rotation).
+4. `app/core/logging.py`:
+   - Added `get_correlation_id()`, `set_correlation_id()`, `reset_correlation_id()`
+     so both FastAPI requests and Celery background tasks share the same `cid:...`
+     in logs.
+
+Schemas Layer (`app/schemas/`):
+5. `app/schemas/common.py`:
+   - `StrictBaseModel`, enums (`AssessmentType`, `GeneratableAssessmentType`,
+     `DifficultyLevel`, `ProgrammingLanguage`, `SqlDialect`, `SubmissionStatus`),
+     `TopicTag`, `ApiErrorResponse`, `ensure_timezone_aware()`.
+6. `app/schemas/system.py` & `app/schemas/health.py`:
+   - Tightened bounds on Phase 1 diagnostic payloads and added `CeleryHealth`
+     metadata to `/health`.
+7. `app/schemas/generation.py`:
+   - Input requests (`MCQGenerationRequest`, `SimulationGenerationRequest`,
+     `UITaskGenerationRequest`, `SQLTaskGenerationRequest`, `BatchGenerationRequest`)
+     and strictly validated response models (`GeneratedMCQQuestion`,
+     `GeneratedSimulationQuestion`, `GeneratedUITaskQuestion`,
+     `GeneratedSQLTaskQuestion`, `BatchGenerationResponse`, `AsyncGenerationJobResponse`).
+8. `app/schemas/submission.py`:
+   - `SubmissionJobPayload` (with cross-field validation per type + UTC timer
+     validation), `EvaluationResult`, `EnqueueSubmissionResponse`,
+     `JobStatusResponse`, `QStashDLQPayload`, `DLQEntry`, `DLQListResponse`.
+
+LangChain Prompts Layer (`app/prompts/`):
+9. `app/prompts/base.py`:
+   - Shared corporate assessment system persona, JSON rules, MNC pattern helper,
+     and `build_prompt_and_parser()`.
+10. `app/prompts/mcq.py`, `simulation.py`, `ui_task.py`, `sql_task.py`:
+    - Specialized `ChatPromptTemplate` + batch Pydantic envelopes (`MCQBatchEnvelope`,
+      `SimulationBatchEnvelope`, `UITaskBatchEnvelope`, `SQLTaskBatchEnvelope`).
+
+Services Layer (`app/services/`):
+11. `app/services/redis_service.py`:
+    - Async `RedisService` + sync `SyncRedisService` with `claim_idempotency_key`,
+      `get_json`/`set_json`, `push_dlq_entry`/`list_dlq_entries`, and Upstash TLS.
+12. `app/services/llm_service.py`:
+    - Added `ainvoke_structured` & `invoke_structured` with automatic fallback
+      from `GROQ_MODEL` to `GROQ_FALLBACK_MODEL`.
+13. `app/services/question_generator.py`:
+    - Unified `QuestionGeneratorService` mapping all 4 formats via `_FORMAT_SPECS`,
+      managing Redis cache lookups, single-format calls, and `asyncio.gather` batches.
+14. `app/services/submission_processor.py`:
+    - `SubmissionProcessorService`: server-side deadline guard + strategy handlers
+      for `MCQ`, `SIMULATION`, `UI_TASK`, and `SQL_TASK`.
+15. `app/services/execution_log_service.py`:
+    - Optional MongoDB Atlas M0 execution run-log upserter (`pymongo` + `certifi`).
+16. `app/services/callback_service.py`:
+    - Optional HTTP callback client (`httpx`) to notify Node.js of completed jobs.
+
+Celery Worker Layer (`app/worker/`):
+17. `app/worker/celery_app.py`:
+    - Celery app configuration for Upstash Cloud Redis TLS, queues, and
+      correlation ID lifecycle signals.
+18. `app/worker/tasks/submission_tasks.py`:
+    - `process_submission_task`: worker-side idempotency, evaluation, MongoDB run
+      log, Node.js callback, exponential backoff retry, and DLQ archival.
+19. `app/worker/tasks/generation_tasks.py`:
+    - `generate_questions_task`: async multi-format AI batch generation task.
+
+API Endpoints & App Wiring (`app/api/v1/` & `app/main.py`):
+20. `app/api/v1/endpoints/generation.py`:
+    - `/api/v1/generate/{mcq,simulation,ui-task,sql-task,batch,async}`.
+21. `app/api/v1/endpoints/workers.py`:
+    - `/api/v1/workers/{qstash/submissions,submissions/enqueue,qstash/dlq,jobs/{task_id},dlq}`.
+22. `app/api/v1/router.py` & `app/main.py`:
+    - Registers new routers and unified exception handlers.
+
+DevOps & Config:
+23. `requirements.txt`, `.env.example`, `docker-compose.yml`, `README.md`, `usePhase2.txt`.
+
+================================================================================
+5. STEP-BY-STEP REQUEST LIFECYCLES (TRACING REAL REQUESTS)
+================================================================================
+
+--------------------------------------------------------------------------------
+JOURNEY A: Student Submits Code -> QStash -> FastAPI -> Celery -> Result
+--------------------------------------------------------------------------------
+1. Student clicks "Submit" in Monaco Editor (React). Node.js saves metadata to
+   PostgreSQL and pushes the submission JSON to Upstash QStash.
+2. Upstash QStash signs the raw JSON bytes into `Upstash-Signature` (HS256 JWT)
+   and sends `POST /api/v1/workers/qstash/submissions`.
+3. `CorrelationIdMiddleware` assigns/forwards `X-Correlation-ID`.
+4. `verify_qstash_request` verifies the JWT against `QSTASH_CURRENT_SIGNING_KEY`
+   (or `NEXT_SIGNING_KEY`) and checks the SHA-256 hash of the raw request body.
+5. Pydantic validates `SubmissionJobPayload` (checks `event_id`, UTC `submitted_at`
+   & `deadline_at`, and type-specific code/query fields). Invalid requests fail
+   immediately with HTTP `422`.
+6. `_dispatch_submission_job` calls `redis_service.claim_idempotency_key(...)`:
+   - If `event_id` was already seen -> returns `202` with `DUPLICATE_SKIPPED`.
+   - If new -> calls `process_submission_task.apply_async(..., queue="submissions")`
+     to push the job onto Upstash Cloud Redis and returns `202 Accepted` with `task_id`.
+7. Meanwhile, the Celery worker pulls the task off Upstash Redis:
+   - `task_prerun` binds the HTTP `correlation_id` so worker logs match API logs!
+   - `submission_processor.process()` verifies `submitted_at <= deadline_at + grace`.
+   - Runs format handler (`MCQ` grading or `SIMULATION`/`UI`/`SQL` static validation).
+   - `execution_log_service.write_run_log()` logs evidence to MongoDB Atlas (if set).
+   - `callback_service.send_submission_result()` POSTs result to Node.js (if set).
+   - Saves completion marker in Redis (`placeprep:worker:result:{event_id}`).
+   - If an unexpected exception fails 3 retries, moves payload to Redis DLQ!
+
+--------------------------------------------------------------------------------
+JOURNEY B: Generating a Multi-Format AI Question via Groq
+--------------------------------------------------------------------------------
+1. Node.js (with `X-Internal-Secret`) calls `POST /api/v1/generate/simulation`.
+2. Pydantic validates `SimulationGenerationRequest` (topic, difficulty, language,
+   `company_pattern`, `count` between 1 and 5).
+3. `QuestionGeneratorService` hashes the normalized request into a Redis cache
+   key. If found in Upstash Redis, returns cached JSON immediately (`cache_hit=True`).
+4. On cache miss, LangChain formats `SIMULATION_PROMPT` with `PydanticOutputParser`
+   schema rules and calls Groq (`llama-3.3-70b-versatile`) in `json_mode`.
+5. If primary fails, `GroqLLMService` retries with `llama-3.1-8b-instant`.
+6. Output is validated against `SimulationBatchEnvelope` (checking starter code,
+   min test cases, `topic_tag`), cached in Upstash Redis for 1 hour, and returned!
+
+================================================================================
+6. UNDERSTANDING THE AUTOMATED TESTS (`tests/`)
+================================================================================
+
+Running `pytest -v` executes 26 tests across 6 files in ~0.11 seconds without
+costing Groq tokens or needing live network calls:
+
+1. `tests/test_health.py` & `tests/test_services.py`:
+   - Phase 1 baseline tests + new test verifying `GroqLLMService.ainvoke_structured`
+     automatically fails over from primary model to fallback model and raises
+     `LLMGenerationError` if both fail.
+2. `tests/test_validation.py`:
+   - Proves malformed JSON, extra fields (`extra="forbid"`), bad Redis TTL/keys,
+     excessive batch budgets (>10), naive datetimes, invalid format fields, and
+     `GAMIFIED` payloads return HTTP `422` with `correlation_id`.
+   - Proves `X-Internal-Secret` returns `401` on bad keys and fails closed (`503`)
+     in production mode if unconfigured.
+3. `tests/test_question_generation.py`:
+   - Uses mocked `llm_service` and `redis_service` to verify `/generate/mcq`,
+     `/simulation`, `/ui-task`, `/sql-task`, `/batch`, `/async` (202 enqueue),
+     Redis cache hits, and `502` on LLM failure.
+4. `tests/test_qstash_webhook.py`:
+   - Generates real HS256 JWT `Upstash-Signature` headers in tests to verify:
+     valid signature -> `202`, duplicate `event_id` -> `DUPLICATE_SKIPPED`,
+     key rotation (`NEXT_SIGNING_KEY`), tampered body -> `401`, expired JWT -> `401`,
+     broker failure -> idempotency rollback (`503`), and DLQ webhook ingestion/listing.
+5. `tests/test_celery_tasks.py`:
+   - Runs Celery in **Eager Mode** (`task_always_eager=True`, meaning tasks run
+     synchronously inside pytest) to test MCQ grading, worker-level duplicate skip,
+     late deadline rejection (`LATE_REJECTED`), Python syntax check, UI criteria
+     scoring, SQL DDL blocking (`DROP TABLE`), and retry exhaustion pushing to DLQ.
+
+================================================================================
+7. ROADMAP: WHAT COMES NEXT IN PHASES 3, 4 & 5
+================================================================================
+
+Now that Phase 2's async pipeline and multi-format AI generation are complete:
+
+- **Phase 3 (Sandbox Execution, Anti-Cheat & Agentic AI)**:
+  - Plugging Atanu & Pankaj's isolated Docker (`gVisor/Kata`, zero-egress,
+    read-only filesystem) runner into the `SIMULATION`/`SQL` execution path.
+  - Building a weekly LangChain ReAct web-scraping agent (PRAW for Reddit,
+    BeautifulSoup/Playwright for GeeksforGeeks) scheduled via Celery Beat.
+  - Redis gamified leaderboards & AI interview endpoints.
+
+- **Phase 4 (Granular Analytics & AI Remediation)**:
+  - Using Groq to generate personalized student study plans and resume feedback
+    based on weak `TopicTag` metrics (e.g., mastery < 50% in `Graphs`).
+
+- **Phase 5 (Company Tracks & Draft Review)**:
+  - Tuning prompts for company-specific tracks (`company_name` strict JSON specs)
+    for Human-in-the-Loop teacher review.
+
+================================================================================
+Summary: Open `app/api/v1/endpoints/workers.py`, `app/worker/tasks/submission_tasks.py`,
+and `app/services/question_generator.py` alongside this guide to see every concept
+in action!
+================================================================================

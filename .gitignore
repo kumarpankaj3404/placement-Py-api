@@ -44,3 +44,7 @@ htmlcov/
 # Logs
 *.log
 logs/
+
+#Text file
+phase_1_Work.txt
+usePhase1.txt 

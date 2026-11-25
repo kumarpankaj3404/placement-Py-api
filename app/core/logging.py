@@ -1,10 +1,27 @@
 import logging
 import sys
-from contextvars import ContextVar
+import uuid
+from contextvars import ContextVar, Token
 from typing import Optional
 
 # Context variable for distributed tracing / correlation IDs across services
 correlation_id_ctx: ContextVar[Optional[str]] = ContextVar("correlation_id", default=None)
+
+
+def get_correlation_id() -> str:
+    """Returns the active correlation ID or 'N/A' if unset."""
+    return correlation_id_ctx.get() or "N/A"
+
+
+def set_correlation_id(correlation_id: Optional[str] = None) -> Token[Optional[str]]:
+    """Binds a correlation ID (generating one if absent) to the current execution context."""
+    cid = (correlation_id or "").strip() or str(uuid.uuid4())
+    return correlation_id_ctx.set(cid)
+
+
+def reset_correlation_id(token: Token[Optional[str]]) -> None:
+    """Resets the correlation ID context variable using its token."""
+    correlation_id_ctx.reset(token)
 
 
 class CorrelationIdFilter(logging.Filter):

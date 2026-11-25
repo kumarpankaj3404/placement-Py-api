@@ -33,6 +33,7 @@ async def get_system_info() -> SystemInfoResponse:
             "fallback": settings.GROQ_FALLBACK_MODEL,
         },
         redis_configured=bool(settings.REDIS_URL),
+        celery_configured=bool(settings.effective_celery_broker_url),
     )
 
 

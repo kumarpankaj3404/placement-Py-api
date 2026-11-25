@@ -1,4 +1,4 @@
-from typing import Optional, Dict, Any
+from typing import Optional
 from pydantic import BaseModel, Field
 
 
@@ -18,6 +18,13 @@ class GroqHealth(BaseModel):
     max_retries: int
 
 
+class CeleryHealth(BaseModel):
+    broker_configured: bool
+    broker_scheme: str
+    always_eager: bool
+    queues: list[str]
+
+
 class HealthResponse(BaseModel):
     status: str = Field(..., description="Overall service status: healthy, degraded, or unhealthy")
     project_name: str
@@ -26,3 +33,4 @@ class HealthResponse(BaseModel):
     uptime_seconds: float
     redis: RedisHealth
     groq: GroqHealth
+    celery: Optional[CeleryHealth] = None
