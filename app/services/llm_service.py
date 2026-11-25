@@ -1,7 +1,9 @@
 import time
 from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
 
+import langchain_groq.chat_models as groq_chat_models
 from langchain_core.messages import HumanMessage
+from langchain_core.output_parsers import PydanticOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_groq import ChatGroq
 from pydantic import BaseModel
@@ -11,6 +13,11 @@ from app.core.exceptions import LLMGenerationError
 from app.core.logging import logger
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
+_STRICT_STRUCTURED_MODELS = getattr(
+    groq_chat_models,
+    "_STRICT_STRUCTURED_OUTPUT_MODELS",
+    frozenset({"openai/gpt-oss-20b", "openai/gpt-oss-120b"}),
+)
 
 
 class GroqLLMService:
@@ -47,6 +54,7 @@ class GroqLLMService:
         temperature: Optional[float] = None,
         max_retries: Optional[int] = None,
         streaming: bool = False,
+        max_tokens: Optional[int] = 4096,
     ) -> ChatGroq:
         """Returns a configured ChatGroq instance."""
         model_name = model or settings.GROQ_MODEL
@@ -63,6 +71,7 @@ class GroqLLMService:
             model_name=model_name,
             temperature=temp,
             max_retries=retries,
+            max_tokens=max_tokens,
             timeout=settings.LLM_REQUEST_TIMEOUT_SECONDS,
             streaming=streaming,
         )
@@ -83,8 +92,24 @@ class GroqLLMService:
         temperature: Optional[float],
     ):
         llm = self.get_llm(model=model_name, temperature=temperature)
-        structured_llm = llm.with_structured_output(output_schema, method="json_mode")
-        return prompt | structured_llm
+        supports_strict_schema = model_name in _STRICT_STRUCTURED_MODELS
+        if supports_strict_schema:
+            configured_prompt = prompt.partial(format_instructions="")
+            structured_llm = llm.with_structured_output(
+                output_schema,
+                method="json_schema",
+                strict=True,
+            )
+        else:
+            parser = PydanticOutputParser(pydantic_object=output_schema)
+            configured_prompt = prompt.partial(
+                format_instructions=parser.get_format_instructions()
+            )
+            structured_llm = llm.with_structured_output(
+                output_schema,
+                method="json_mode",
+            )
+        return configured_prompt | structured_llm
 
     async def ainvoke_structured(
         self,

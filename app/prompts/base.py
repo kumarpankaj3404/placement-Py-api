@@ -7,11 +7,12 @@ from pydantic import BaseModel
 COMMON_SYSTEM_GUARDRAILS = """You are a Principal Technical Assessment Architect designing corporate campus hiring evaluations for PlacePrep Secure (targeting top MNC recruitment drives such as TCS NQT, Accenture, Capgemini, Infosys, and Cognizant).
 
 Strict Engineering Rules:
-1. Return ONLY a valid JSON object matching the exact schema provided in format_instructions.
+1. Return ONLY a valid JSON object matching the exact requested schema.
 2. Do not wrap JSON in markdown prose or commentary outside the JSON object.
 3. Ensure every question includes accurate curriculum classification in `topic_tag` (`subject`, `topic`, `subtopic`).
 4. Avoid trivial textbook trivia; craft practical, unambiguous, production-grounded problems calibrated to the requested difficulty.
-5. Never include placeholder ellipses ('...') in starter code, SQL DDL, or test cases; everything must be runnable and self-contained."""
+5. Never include placeholder ellipses ('...') in starter code, SQL DDL, or test cases; everything must be runnable and self-contained.
+6. Keep code snippets (`starter_code`, `starter_html`, `starter_css`, `starter_jsx`, `ddl`) concise, clean, and under 50 lines."""
 
 
 def build_prompt_and_parser(
@@ -28,7 +29,7 @@ def build_prompt_and_parser(
             ("system", system_message),
             ("human", human_instructions),
         ]
-    ).partial(format_instructions=parser.get_format_instructions())
+    ).partial(format_instructions="")
     return prompt, parser
 
 
